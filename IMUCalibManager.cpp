@@ -265,7 +265,7 @@ void IMUCalibManager::processData(const IMUDataPoint& data) {
                     m_levelSampleCount = 0;
                     m_levelSum = RTVector3(0, 0, 0);
                     m_gyroSum = RTVector3(0, 0, 0); 
-                } else if (m_caliStatus.caliType == CALI_TYPE_GYRO_STATIC) { // 处理陀螺仪静止校准振动情况
+                } else if (m_caliStatus.caliType == CALI_TYPE_GYRO_STATIC) {
                     m_levelSampleCount = 0;
                     m_gyroSum = RTVector3(0, 0, 0); 
                 }

@@ -53,7 +53,7 @@ typedef enum {
 
 typedef enum {
     CALI_TYPE_IDLE              = 0,
-    CALI_TYPE_GYRO_STATIC       = 0x01, // 新增：陀螺仪静止零偏校准
+    CALI_TYPE_GYRO_STATIC       = 0x01,
     CALI_TYPE_ACC_SIX_POINT     = 0x02,
     CALI_TYPE_IMU_ORTH          = 0x03,
     CALI_TYPE_ACCM_SIX_POINT    = 0x04,
@@ -65,7 +65,7 @@ typedef enum {
 
 typedef enum {
     CALI_STEP_IDLE          = 0x00,
-	CALI_STEP_GYRO_STATIC   = 0x02, // 新增：陀螺仪静止校准步骤
+	CALI_STEP_GYRO_STATIC   = 0x02,
     CALI_STEP_IMU_ORTH      = 0x03,
     CALI_STEP_IMU_X_P       = 0x04,
     CALI_STEP_IMU_X_N       = 0x08,
@@ -117,7 +117,7 @@ public:
 
     bool startAccelCalib();
     bool startLevelCalib();
-    bool startStaticGyroCalib(); // 新增：开机静止陀螺仪校准接口
+    bool startStaticGyroCalib();
     bool stopCalib();
 
     // 写入接口
@@ -129,7 +129,6 @@ public:
     
     CaliStatus_t getCaliStatus();
 
-    // 新增：静态修正工具函数，方便你实时调用
     static void applyIMUCalibration(
         const RTVector3& rawAccel, const RTVector3& rawGyro,
         const Matrix3x3& accelScaleMat, const Vector3& accelBias,
@@ -179,7 +178,7 @@ private:
     bool m_sideDone[6];
     int m_sideCounts[6]; 
     const int m_targetCounts = 200; 
-    const int m_gyroTargetCounts = 1000; // 新增：陀螺仪静止校准需要更多样本以确保稳定性(例如1000Hz下代表1秒)
+    const int m_gyroTargetCounts = 1000;
     
     RTVector3 m_faceSum[6];
     RTVector3 m_faceAvg[6];
