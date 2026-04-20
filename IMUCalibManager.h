@@ -17,7 +17,7 @@ const RTFLOAT GYRO_E_LIMIT = 0.05;
 const RTFLOAT GYRO_MAG_LIMIT = 0.35;      
 const RTFLOAT DIPANGLE_LIMIT = 10.0;
 
-// 环形缓冲区大小，1024 足以缓冲 1000Hz 下 1 秒的数据
+// 环形缓冲区大小
 const size_t RING_BUFFER_SIZE = 256; 
 
 typedef struct {
@@ -53,6 +53,7 @@ typedef enum {
 
 typedef enum {
     CALI_TYPE_IDLE              = 0,
+    CALI_TYPE_GYRO_STATIC       = 0x01, // 新增：陀螺仪静止零偏校准
     CALI_TYPE_ACC_SIX_POINT     = 0x02,
     CALI_TYPE_IMU_ORTH          = 0x03,
     CALI_TYPE_ACCM_SIX_POINT    = 0x04,
@@ -64,6 +65,7 @@ typedef enum {
 
 typedef enum {
     CALI_STEP_IDLE          = 0x00,
+	CALI_STEP_GYRO_STATIC   = 0x02, // 新增：陀螺仪静止校准步骤
     CALI_STEP_IMU_ORTH      = 0x03,
     CALI_STEP_IMU_X_P       = 0x04,
     CALI_STEP_IMU_X_N       = 0x08,
@@ -115,6 +117,7 @@ public:
 
     bool startAccelCalib();
     bool startLevelCalib();
+    bool startStaticGyroCalib(); // 新增：开机静止陀螺仪校准接口
     bool stopCalib();
 
     // 写入接口
@@ -122,9 +125,16 @@ public:
 
     void saveMatrixToFile(const char* filepath, bool isValid);
     bool loadMatrixFromFile(const char* filepath);
-    bool loadFinalMatrixFromFile(const char* filepath, Matrix3x3& outScaleMat, Vector3& outBiasVec);
+    bool loadFinalMatrixFromFile(const char* filepath, Matrix3x3& outAccelScaleMat, Vector3& outAccelBiasVec, Matrix3x3& outGyroRotMat, Vector3& outGyroBiasVec);
     
     CaliStatus_t getCaliStatus();
+
+    // 新增：静态修正工具函数，方便你实时调用
+    static void applyIMUCalibration(
+        const RTVector3& rawAccel, const RTVector3& rawGyro,
+        const Matrix3x3& accelScaleMat, const Vector3& accelBias,
+        const Matrix3x3& gyroRotMat, const Vector3& gyroBias,
+        RTVector3& correctedAccel, RTVector3& correctedGyro);
 
 private:
     bool resetStatus();
@@ -149,9 +159,9 @@ private:
     IMUDataPoint m_ringBuffer[RING_BUFFER_SIZE];
     size_t m_pushIdx;
     size_t m_popIdx;
-    std::mutex m_dataMutex; // 保护 ringBuffer、pushIdx 和 popIdx 的唯一锁
+    std::mutex m_dataMutex;
 
-    // 仅用于让线程优雅休眠，不参与任何数据保护
+    // 线程休眠锁
     std::mutex m_sleepMutex;
     std::condition_variable m_sleepCV;
 
@@ -169,9 +179,13 @@ private:
     bool m_sideDone[6];
     int m_sideCounts[6]; 
     const int m_targetCounts = 200; 
+    const int m_gyroTargetCounts = 1000; // 新增：陀螺仪静止校准需要更多样本以确保稳定性(例如1000Hz下代表1秒)
+    
     RTVector3 m_faceSum[6];
     RTVector3 m_faceAvg[6];
+    
     RTVector3 m_levelSum;
+    RTVector3 m_gyroSum; 
     int m_levelSampleCount;
 
     // 时间控制
@@ -183,6 +197,7 @@ private:
     // 校准结果
     Matrix3x3 m_calibGain;
     Vector3 m_calibBias;
+    Vector3 m_gyroBias; 
     RTFLOAT m_boardRollOffset;
     RTFLOAT m_boardPitchOffset;
     bool m_matrixComputed;

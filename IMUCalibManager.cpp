@@ -15,6 +15,11 @@ IMUCalibManager::IMUCalibManager()
 {
     m_boardRollOffset = 0.0;
     m_boardPitchOffset = 0.0;
+    
+    m_gyroBias.v[0] = 0.0;
+    m_gyroBias.v[1] = 0.0;
+    m_gyroBias.v[2] = 0.0;
+
     memset(m_accelMagHistory, 0, sizeof(m_accelMagHistory));
     memset(m_gyroMagHistory, 0, sizeof(m_gyroMagHistory));
     
@@ -43,6 +48,7 @@ bool IMUCalibManager::resetStatus() {
     m_caliStatus.caliStaCode.all = 0;
 
     m_levelSum = RTVector3(0, 0, 0);
+    m_gyroSum = RTVector3(0, 0, 0); 
     m_levelSampleCount = 0;
     m_lastAccel = RTVector3(0, 0, 0);
 
@@ -51,7 +57,7 @@ bool IMUCalibManager::resetStatus() {
     m_aSum = m_aSumSq = m_gSum = m_gSumSq = 0;
 
     m_calibrationStartTime = std::chrono::steady_clock::time_point::min();
-    m_lastVibrationTime = std::chrono::steady_clock::time_point::min(); 
+    m_lastVibrationTime = std::chrono::steady_clock::time_point::min();
 
     {
         std::lock_guard<std::mutex> dLock(m_dataMutex);
@@ -99,7 +105,6 @@ void IMUCalibManager::threadFunc() {
 
     while (m_running.load()) {
         {
-            // 休眠 20ms，让出 CPU
             std::unique_lock<std::mutex> lock(m_sleepMutex);
             m_sleepCV.wait_for(lock, std::chrono::milliseconds(20));
         }
@@ -115,7 +120,6 @@ void IMUCalibManager::threadFunc() {
             processData(data);
         }
 
-        // 处理耗时算法
         update(); 
     }
 }
@@ -144,6 +148,20 @@ bool IMUCalibManager::startLevelCalib() {
         m_caliStatus.caliSta = CALI_STA_OBSERVERING;
         m_caliStatus.caliStep = CALI_STEP_IDLE;
         m_caliStatus.caliType = CALI_TYPE_IMU_ORTH;
+        m_isCalibrating.store(true, std::memory_order_release);
+        return true;
+    }
+    return false;
+}
+
+bool IMUCalibManager::startStaticGyroCalib() {
+    if (m_caliStatus.caliSta == CALI_STA_IDLE || m_caliStatus.caliSta == CALI_STA_DONE || m_caliStatus.caliSta == CALI_STA_ERR) {
+        resetStatus();
+        std::lock_guard<std::mutex> lock(m_statusMutex);
+        m_calibrationStartTime = std::chrono::steady_clock::now(); 
+        m_caliStatus.caliSta = CALI_STA_OBSERVERING;
+        m_caliStatus.caliStep = CALI_STEP_IDLE;
+        m_caliStatus.caliType = CALI_TYPE_GYRO_STATIC;
         m_isCalibrating.store(true, std::memory_order_release);
         return true;
     }
@@ -246,6 +264,10 @@ void IMUCalibManager::processData(const IMUDataPoint& data) {
                 } else if (m_caliStatus.caliType == CALI_TYPE_IMU_ORTH) {
                     m_levelSampleCount = 0;
                     m_levelSum = RTVector3(0, 0, 0);
+                    m_gyroSum = RTVector3(0, 0, 0); 
+                } else if (m_caliStatus.caliType == CALI_TYPE_GYRO_STATIC) { // 处理陀螺仪静止校准振动情况
+                    m_levelSampleCount = 0;
+                    m_gyroSum = RTVector3(0, 0, 0); 
                 }
             }
             m_caliStatus.caliSta = CALI_STA_OBSERVERING; 
@@ -327,7 +349,9 @@ void IMUCalibManager::processData(const IMUDataPoint& data) {
                 
                 m_caliStatus.caliSta = CALI_STA_SAMPLING;
                 m_caliStatus.caliStep = CALI_STEP_IMU_ORTH;
+                
                 m_levelSum += accel;
+                m_gyroSum += gyro;
                 m_levelSampleCount++;
                 
                 int actualOrthProgress = (int)((m_levelSampleCount / (RTFLOAT)m_targetCounts) * 100); 
@@ -339,6 +363,22 @@ void IMUCalibManager::processData(const IMUDataPoint& data) {
                     m_caliStatus.caliStep = CALI_STEP_DATA_PROCESS;
                     m_caliStatus.caliSta = CALI_STA_COMPUTING;
                 }
+            }
+        } else if (m_caliStatus.caliType == CALI_TYPE_GYRO_STATIC) {
+            m_caliStatus.caliSta = CALI_STA_SAMPLING;
+            m_caliStatus.caliStep = CALI_STEP_GYRO_STATIC;
+            
+            m_gyroSum += gyro;
+            m_levelSampleCount++;
+            
+            int actualProgress = (int)((m_levelSampleCount / (RTFLOAT)m_gyroTargetCounts) * 100); 
+            if (actualProgress > m_caliStatus.caliProgress[0]) {
+                m_caliStatus.caliProgress[0] = actualProgress;
+            }
+            
+            if (m_levelSampleCount >= m_gyroTargetCounts) {
+                m_caliStatus.caliStep = CALI_STEP_DATA_PROCESS;
+                m_caliStatus.caliSta = CALI_STA_COMPUTING;
             }
         }
     }
@@ -395,16 +435,31 @@ void IMUCalibManager::update() {
                 m_isCalibrating.store(false, std::memory_order_release);
                 return;
             }
-            RTVector3 avg(m_levelSum.x() / (RTFLOAT)m_targetCounts, m_levelSum.y() / (RTFLOAT)m_targetCounts, m_levelSum.z() / (RTFLOAT)m_targetCounts);
             
-            RTFLOAT cx = m_calibGain.m[0][0] * (avg.x() - m_calibBias.v[0]) + m_calibGain.m[0][1] * (avg.y() - m_calibBias.v[1]) + m_calibGain.m[0][2] * (avg.z() - m_calibBias.v[2]);
-            RTFLOAT cy = m_calibGain.m[1][0] * (avg.x() - m_calibBias.v[0]) + m_calibGain.m[1][1] * (avg.y() - m_calibBias.v[1]) + m_calibGain.m[1][2] * (avg.z() - m_calibBias.v[2]);
-            RTFLOAT cz = m_calibGain.m[2][0] * (avg.x() - m_calibBias.v[0]) + m_calibGain.m[2][1] * (avg.y() - m_calibBias.v[1]) + m_calibGain.m[2][2] * (avg.z() - m_calibBias.v[2]);
+            RTVector3 avgAccel(m_levelSum.x() / (RTFLOAT)m_targetCounts, m_levelSum.y() / (RTFLOAT)m_targetCounts, m_levelSum.z() / (RTFLOAT)m_targetCounts);
+            
+            RTVector3 avgGyro(m_gyroSum.x() / (RTFLOAT)m_targetCounts, m_gyroSum.y() / (RTFLOAT)m_targetCounts, m_gyroSum.z() / (RTFLOAT)m_targetCounts);
+            m_gyroBias.v[0] = avgGyro.x();
+            m_gyroBias.v[1] = avgGyro.y();
+            m_gyroBias.v[2] = avgGyro.z();
+
+            RTFLOAT cx = m_calibGain.m[0][0] * (avgAccel.x() - m_calibBias.v[0]) + m_calibGain.m[0][1] * (avgAccel.y() - m_calibBias.v[1]) + m_calibGain.m[0][2] * (avgAccel.z() - m_calibBias.v[2]);
+            RTFLOAT cy = m_calibGain.m[1][0] * (avgAccel.x() - m_calibBias.v[0]) + m_calibGain.m[1][1] * (avgAccel.y() - m_calibBias.v[1]) + m_calibGain.m[1][2] * (avgAccel.z() - m_calibBias.v[2]);
+            RTFLOAT cz = m_calibGain.m[2][0] * (avgAccel.x() - m_calibBias.v[0]) + m_calibGain.m[2][1] * (avgAccel.y() - m_calibBias.v[1]) + m_calibGain.m[2][2] * (avgAccel.z() - m_calibBias.v[2]);
             
             m_boardRollOffset = atan2(cy, cz);
             m_boardPitchOffset = atan2(-cx, sqrt(cy * cy + cz * cz));
 
             m_calibValid = true;
+            saveMatrixToFile("imu_accel_matrix.ini", m_calibValid);
+        } else if (currentType == CALI_TYPE_GYRO_STATIC) {
+            RTVector3 avgGyro(m_gyroSum.x() / (RTFLOAT)m_gyroTargetCounts, 
+                              m_gyroSum.y() / (RTFLOAT)m_gyroTargetCounts, 
+                              m_gyroSum.z() / (RTFLOAT)m_gyroTargetCounts);
+            m_gyroBias.v[0] = avgGyro.x();
+            m_gyroBias.v[1] = avgGyro.y();
+            m_gyroBias.v[2] = avgGyro.z();
+
             saveMatrixToFile("imu_accel_matrix.ini", m_calibValid);
         }
 
@@ -555,13 +610,15 @@ CaliStatus_t IMUCalibManager::getCaliStatus() {
 }
 
 void IMUCalibManager::saveMatrixToFile(const char* filepath, bool isValid) {
-    if (!m_matrixComputed) return;
+    if (!m_matrixComputed && m_caliStatus.caliType != CALI_TYPE_GYRO_STATIC)
+        return;
 
     FILE *fp = fopen(filepath, "w");
-    if (!fp) return;
+    if (!fp)
+        return;
 
     fprintf(fp, "# ====================================================\n");
-    fprintf(fp, "# Accelerometer Calibration Matrix Data\n");
+    fprintf(fp, "# IMU Calibration Matrix Data\n");
     fprintf(fp, "# ====================================================\n\n");
     
     fprintf(fp, "AccelCalMatrixValid=%s\n\n", isValid ? "true" : "false");
@@ -575,12 +632,19 @@ void IMUCalibManager::saveMatrixToFile(const char* filepath, bool isValid) {
     fprintf(fp, "  %10.7f, %10.7f, %10.7f\n", (double)m_calibGain.m[2][0], (double)m_calibGain.m[2][1], (double)m_calibGain.m[2][2]);
     fprintf(fp, "]\n\n");
 
-    fprintf(fp, "# 3x1 Bias / Offset Vector (B)\n");
+    fprintf(fp, "# 3x1 Accel Bias / Offset Vector (B)\n");
     fprintf(fp, "BiasVector = [\n");
     fprintf(fp, "  %10.7f\n", (double)m_calibBias.v[0]);
     fprintf(fp, "  %10.7f\n", (double)m_calibBias.v[1]);
     fprintf(fp, "  %10.7f\n", (double)m_calibBias.v[2]);
-    fprintf(fp, "]\n");
+    fprintf(fp, "]\n\n");
+
+    fprintf(fp, "# 3x1 Gyro Bias Vector\n");
+    fprintf(fp, "GyroBiasVector = [\n");
+    fprintf(fp, "  %10.7f\n", (double)m_gyroBias.v[0]);
+    fprintf(fp, "  %10.7f\n", (double)m_gyroBias.v[1]);
+    fprintf(fp, "  %10.7f\n", (double)m_gyroBias.v[2]);
+    fprintf(fp, "]\n\n");
     
     fprintf(fp, "# Level Calibration Trim (Radians)\n");
     fprintf(fp, "BoardRollOffset=%10.7f\n", (double)m_boardRollOffset);
@@ -624,6 +688,14 @@ bool IMUCalibManager::loadMatrixFromFile(const char* filepath) {
                     m_calibBias.v[i] = (RTFLOAT)t0;
                 }
             }
+        } else if (strstr(line, "GyroBiasVector = [")) {
+            for (int i = 0; i < 3; i++) {
+                if (fgets(line, sizeof(line), fp)) {
+                    double t0;
+                    sscanf(line, " %lf", &t0);
+                    m_gyroBias.v[i] = (RTFLOAT)t0;
+                }
+            }
         }
         else if (strstr(line, "BoardRollOffset=")) {
             double t0;
@@ -646,7 +718,7 @@ bool IMUCalibManager::loadMatrixFromFile(const char* filepath) {
     return valid;
 }
 
-bool IMUCalibManager::loadFinalMatrixFromFile(const char* filepath, Matrix3x3& outScaleMat, Vector3& outBiasVec) {
+bool IMUCalibManager::loadFinalMatrixFromFile(const char* filepath, Matrix3x3& outAccelScaleMat, Vector3& outAccelBiasVec, Matrix3x3& outGyroRotMat, Vector3& outGyroBiasVec) {
     FILE *fp = fopen(filepath, "r");
     if (!fp) return false;
 
@@ -654,6 +726,7 @@ bool IMUCalibManager::loadFinalMatrixFromFile(const char* filepath, Matrix3x3& o
     bool valid = false;
     Matrix3x3 gain = {{{1.0,0,0},{0,1.0,0},{0,0,1.0}}};
     Vector3 bias = {{0,0,0}};
+    Vector3 gyroBias = {{0,0,0}}; 
     RTFLOAT rollOff = 0, pitchOff = 0;
 
     while (fgets(line, sizeof(line), fp)) {
@@ -674,6 +747,14 @@ bool IMUCalibManager::loadFinalMatrixFromFile(const char* filepath, Matrix3x3& o
                 }
             }
         }
+        else if (strstr(line, "GyroBiasVector = [")) {
+            for (int i = 0; i < 3; i++) {
+                if (fgets(line, sizeof(line), fp)) {
+                    double t0; sscanf(line, " %lf", &t0);
+                    gyroBias.v[i] = (RTFLOAT)t0;
+                }
+            }
+        }
         else if (strstr(line, "BoardRollOffset=")) {
             double t0; sscanf(line, "BoardRollOffset=%lf", &t0); rollOff = (RTFLOAT)t0;
         }
@@ -685,7 +766,9 @@ bool IMUCalibManager::loadFinalMatrixFromFile(const char* filepath, Matrix3x3& o
 
     if (!valid) return false;
 
-    outBiasVec = bias;
+    outAccelBiasVec = bias;
+    outGyroBiasVec = gyroBias;
+
     RTFLOAT cr = cos(-rollOff), sr = sin(-rollOff);
     RTFLOAT cp = cos(-pitchOff), sp = sin(-pitchOff);
     Matrix3x3 rotMat;
@@ -693,12 +776,41 @@ bool IMUCalibManager::loadFinalMatrixFromFile(const char* filepath, Matrix3x3& o
     rotMat.m[1][0] = sr * sp;      rotMat.m[1][1] = cr;   rotMat.m[1][2] = sr * cp;
     rotMat.m[2][0] = cr * sp;      rotMat.m[2][1] = -sr;  rotMat.m[2][2] = cr * cp;
     
+    outGyroRotMat = rotMat;
+    
     for(int i = 0; i < 3; i++) {
         for(int j = 0; j < 3; j++) {
-            outScaleMat.m[i][j] = rotMat.m[i][0] * gain.m[0][j] + 
-                                  rotMat.m[i][1] * gain.m[1][j] + 
-                                  rotMat.m[i][2] * gain.m[2][j];
+            outAccelScaleMat.m[i][j] = rotMat.m[i][0] * gain.m[0][j] + 
+                                       rotMat.m[i][1] * gain.m[1][j] + 
+                                       rotMat.m[i][2] * gain.m[2][j];
         }
     }
     return true;
+}
+
+void IMUCalibManager::applyIMUCalibration(
+    const RTVector3& rawAccel, const RTVector3& rawGyro,
+    const Matrix3x3& accelScaleMat, const Vector3& accelBias,
+    const Matrix3x3& gyroRotMat, const Vector3& gyroBias,
+    RTVector3& correctedAccel, RTVector3& correctedGyro) 
+{
+    RTFLOAT ax = rawAccel.x() - accelBias.v[0];
+    RTFLOAT ay = rawAccel.y() - accelBias.v[1];
+    RTFLOAT az = rawAccel.z() - accelBias.v[2];
+
+    correctedAccel = RTVector3(
+        accelScaleMat.m[0][0] * ax + accelScaleMat.m[0][1] * ay + accelScaleMat.m[0][2] * az,
+        accelScaleMat.m[1][0] * ax + accelScaleMat.m[1][1] * ay + accelScaleMat.m[1][2] * az,
+        accelScaleMat.m[2][0] * ax + accelScaleMat.m[2][1] * ay + accelScaleMat.m[2][2] * az
+    );
+
+    RTFLOAT gx = rawGyro.x() - gyroBias.v[0];
+    RTFLOAT gy = rawGyro.y() - gyroBias.v[1];
+    RTFLOAT gz = rawGyro.z() - gyroBias.v[2];
+
+    correctedGyro = RTVector3(
+        gyroRotMat.m[0][0] * gx + gyroRotMat.m[0][1] * gy + gyroRotMat.m[0][2] * gz,
+        gyroRotMat.m[1][0] * gx + gyroRotMat.m[1][1] * gy + gyroRotMat.m[1][2] * gz,
+        gyroRotMat.m[2][0] * gx + gyroRotMat.m[2][1] * gy + gyroRotMat.m[2][2] * gz
+    );
 }
